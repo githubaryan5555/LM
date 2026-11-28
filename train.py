@@ -34,39 +34,39 @@ def train_model():
     val_data = np.memmap(config.val_path, dtype=np.uint16, mode="r")
 
     # Sequential dataset positions
-train_position = 0
-val_position = 0
+    train_position = 0
+    val_position = 0
 
-def get_batch(split):
-    global train_position, val_position
+    def get_batch(split):
+        global train_position, val_position
 
-    data = train_data if split == "train" else val_data
-    position = train_position if split == "train" else val_position
+        data = train_data if split == "train" else val_data
+        position = train_position if split == "train" else val_position
 
-    batch_x = []
-    batch_y = []
+        batch_x = []
+        batch_y = []
 
-    for _ in range(config.batch_size):
-        if position + config.block_size + 1 >= len(data):
-            position = 0
+        for _ in range(config.batch_size):
+            if position + config.block_size + 1 >= len(data):
+                position = 0
 
-        x = data[position:position + config.block_size]
-        y = data[position + 1:position + config.block_size + 1]
+            x = data[position:position + config.block_size]
+            y = data[position + 1:position + config.block_size + 1]
 
-        batch_x.append(x)
-        batch_y.append(y)
+            batch_x.append(x)
+            batch_y.append(y)
+    
+            position += config.block_size
 
-        position += config.block_size
+        if split == "train":
+            train_position = position
+        else:
+            val_position = position
 
-    if split == "train":
-        train_position = position
-    else:
-        val_position = position
+        X = np.stack(batch_x).astype(np.int64)
+        Y = np.stack(batch_y).astype(np.int64)
 
-    X = np.stack(batch_x).astype(np.int64)
-    Y = np.stack(batch_y).astype(np.int64)
-
-    return torch.from_numpy(X).to(device), torch.from_numpy(Y).to(device)
+        return torch.from_numpy(X).to(device), torch.from_numpy(Y).to(device)
 
 
     
