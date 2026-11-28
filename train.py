@@ -1,4 +1,3 @@
-
 import math
 import time
 import random
@@ -34,44 +33,17 @@ def train_model():
     train_data = np.memmap(config.train_path, dtype=np.uint16, mode="r")
     val_data = np.memmap(config.val_path, dtype=np.uint16, mode="r")
 
-    
-        # Sequential dataset positions
-train_position = 0
-val_position = 0
-
-def get_batch(split):
-        global train_position, val_position
-
+    def get_batch(split):
         data = train_data if split == "train" else val_data
-        position = train_position if split == "train" else val_position
+        ix = np.random.randint(len(data) - config.block_size - 1,
+                               size=config.batch_size)
+        x = np.stack([data[i:i + config.block_size] for i in ix]).astype(np.int64)
+        y = np.stack([data[i + 1:i + config.block_size + 1] for i in ix]).astype(np.int64)
+        return torch.from_numpy(x).to(device), torch.from_numpy(y).to(device)
 
-        batch_x = []
-        batch_y = []
-    
-        for _ in range(config.batch_size):
-            if position + config.block_size + 1 >= len(data):
-                position = 0
-
-            x = data[position:position + config.block_size]
-            y = data[position + 1:position + config.block_size + 1]
-
-            batch_x.append(x)
-            batch_y.append(y)
-
-            position += config.block_size
-    
-        if split == "train":
-            train_position = position
-        else:
-            val_position = position
-
-        X = np.stack(batch_x).astype(np.int64)
-        Y = np.stack(batch_y).astype(np.int64)
-  
-        return torch.from_numpy(X).to(device), torch.from_numpy(Y).to(device)
-        # Tokenizer (for sampling)
-from tokenizers import Tokenizer
-tokenizer = Tokenizer.from_file(str(config.tokenizer_path))
+    # Tokenizer (for sampling)
+    from tokenizers import Tokenizer
+    tokenizer = Tokenizer.from_file(str(config.tokenizer_path))
 
     # Model
     model = Model(config).to(device)
