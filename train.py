@@ -68,7 +68,7 @@ def get_batch(split):
         X = np.stack(batch_x).astype(np.int64)
         Y = np.stack(batch_y).astype(np.int64)
   
-        return torch.from_numpy(X).to(device), torch.from_numpy(Y).to(device).   
+        return torch.from_numpy(X).to(device), torch.from_numpy(Y).to(device)
         # Tokenizer (for sampling)
     from tokenizers import Tokenizer
     tokenizer = Tokenizer.from_file(str(config.tokenizer_path))
