@@ -70,8 +70,8 @@ def get_batch(split):
   
         return torch.from_numpy(X).to(device), torch.from_numpy(Y).to(device)
         # Tokenizer (for sampling)
-    from tokenizers import Tokenizer
-    tokenizer = Tokenizer.from_file(str(config.tokenizer_path))
+from tokenizers import Tokenizer
+tokenizer = Tokenizer.from_file(str(config.tokenizer_path))
 
     # Model
     model = Model(config).to(device)
