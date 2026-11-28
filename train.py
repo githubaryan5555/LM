@@ -32,13 +32,15 @@ def train_model():
     # Datasets
     train_data = np.memmap(config.train_path, dtype=np.uint16, mode="r")
     val_data = np.memmap(config.val_path, dtype=np.uint16, mode="r")
-
-    # Sequential dataset positions
     train_position = 0
     val_position = 0
 
+    
+    # Sequential dataset positions
+    
+
     def get_batch(split):
-        global train_position, val_position
+        nonlocal train_position, val_position
 
         data = train_data if split == "train" else val_data
         position = train_position if split == "train" else val_position
