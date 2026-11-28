@@ -34,7 +34,7 @@ def train_model():
     train_data = np.memmap(config.train_path, dtype=np.uint16, mode="r")
     val_data = np.memmap(config.val_path, dtype=np.uint16, mode="r")
 
-    def get_batch(split):
+    
         # Sequential dataset positions
 train_position = 0
 val_position = 0
