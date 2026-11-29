@@ -38,7 +38,7 @@ class ModelConfig:
     max_iters: int = 5000
     warmup_steps: int = 100
     min_lr: float = 2e-4
-    eval_interval: int = 100
+    eval_interval: int = 30#100
     eval_iters: int = 256
     
     batch_size: int = 128
