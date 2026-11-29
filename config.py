@@ -36,19 +36,19 @@ class ModelConfig:
     compile: bool = True
     learning_rate: float = 8e-4
     max_iters: int = 5000
-    warmup_steps: int = 100
+    warmup_steps: int = 250
     min_lr: float = 2e-4
-    eval_interval: int = 30#100
+    eval_interval: int = 250
     eval_iters: int = 256
     
     batch_size: int = 128
     gradient_accumulation_steps: int = 32
     
-    train_samples: int = 16
+    train_samples: int = 8
     train_sample_max_tokens: int = 64
     temperature: float = 0.8
     top_k: int = 64
-    sample_size: int = 128
+    sample_size: int = 64
     # text generarion test every eval. 16 tokens of random samples taken 1:1 ratio from train and val bns
   
     # Optimizer
