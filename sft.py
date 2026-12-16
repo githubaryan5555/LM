@@ -38,7 +38,7 @@ BLOCK_SIZE = 256
 
 # Batch configuration
 BATCH_SIZE = 64
-GRAD_ACCUM = 4
+GRAD_ACCUM = 1
 
 # Optimizer
 LEARNING_RATE = 1e-5
@@ -49,7 +49,7 @@ WEIGHT_DECAY = 0.01
 GRAD_CLIP = 1.0
 
 # Evaluation
-EVAL_INTERVAL = 25
+EVAL_INTERVAL = 10
 EVAL_ITERS = 20
 
 PRINT_EVERY = 10
