@@ -8,7 +8,7 @@ class ModelConfig:
     rope_dim: int = 64
     
     # Core architecture
-    vocab_size: int = 16384
+    vocab_size: int = 32768
     block_size: int = 1024
     n_layer: int = 7
     n_embd: int = 512
@@ -41,7 +41,7 @@ class ModelConfig:
     eval_interval: int = 250
     eval_iters: int = 128
     
-    batch_size: int = 16
+    batch_size: int = 8
     gradient_accumulation_steps: int = 4
     
     train_samples: int = 8
