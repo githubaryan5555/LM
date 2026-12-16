@@ -22,8 +22,8 @@ class ModelConfig:
     # Mixture of expert
     n_experts: int = 16
     n_experts_per_token: int = 2
-    expert_intermediate_size: int = 512
-    shared_expert_intermediate_size: int = 512
+    expert_intermediate_size: int = 768
+    shared_expert_intermediate_size: int = 768
     use_shared_expert: bool = True
 
     # Multi-token prediction
