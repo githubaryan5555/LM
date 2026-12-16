@@ -11,8 +11,8 @@ class ModelConfig:
     vocab_size: int = 32768
     block_size: int = 1024
     n_layer: int = 8
-    n_embd: int = 1024
-    n_head: int = 8
+    n_embd: int = 768
+    n_head: int = 12
 
     
     # Multi-head latent attention
