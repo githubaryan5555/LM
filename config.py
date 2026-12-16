@@ -8,7 +8,7 @@ class ModelConfig:
     rope_dim: int = 64
     
     # Core architecture
-    vocab_size: int = 65536
+    vocab_size: int = 32768
     block_size: int = 1024
     n_layer: int = 7
     n_embd: int = 512
