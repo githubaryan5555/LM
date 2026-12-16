@@ -10,7 +10,7 @@ class ModelConfig:
     # Core architecture
     vocab_size: int = 32768
     block_size: int = 1024
-    n_layer: int = 7
+    n_layer: int = 14
     n_embd: int = 512
     n_head: int = 8
 
