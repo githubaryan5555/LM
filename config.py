@@ -41,8 +41,8 @@ class ModelConfig:
     eval_interval: int = 250
     eval_iters: int = 128
     
-    batch_size: int = 16
-    gradient_accumulation_steps: int = 4
+    batch_size: int = 32
+    gradient_accumulation_steps: int = 0
     
     train_samples: int = 8
     train_sample_max_tokens: int = 64
