@@ -12,7 +12,7 @@ class ModelConfig:
     block_size: int = 1024
     n_layer: int = 8
     n_embd: int = 1024
-    n_head: int = 16
+    n_head: int = 8
 
     
     # Multi-head latent attention
