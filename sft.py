@@ -1,16 +1,18 @@
 
 import os
 import math
+import time
 import random
-from pathlib import Path
-from dataclasses import asdict, is_dataclass
-
 import numpy as np
 import torch
-import torch.nn as nn
 
-from config import ModelConfig
+from pathlib import Path
+from tqdm.auto import tqdm
+
+from tokenizers import Tokenizer
+
 from model import Model
+from config import ModelConfig
 
 
 # ============================================================
@@ -55,395 +57,410 @@ PRINT_EVERY = 10
 SEED = 5555
 DTYPE = "float16"
 
+# Generation
+TEMPERATURE = 0.8
+TOP_K = 50
+MAX_NEW_TOKENS = 256
+NUM_SAMPLES = 4
+PROMPT_TOKENS = 16
+
 # Special token IDs
 USER_START = 188
-USER_END   = 189
-LM_START   = 190
-LM_END     = 191
-CTX_START  = 192
-CTX_END    = 193
+USER_END = 189
+LM_START = 190
+LM_END = 191
+CTX_START = 192
+CTX_END = 193
+
+SPECIAL_TOKENS = {
+    "USER_START": USER_START,
+    "USER_END": USER_END,
+    "LM_START": LM_START,
+    "LM_END": LM_END,
+    "CTX_START": CTX_START,
+    "CTX_END": CTX_END,
+}
 
 
 # ============================================================
-# REPRODUCIBILITY
+# MAIN TRAINING FUNCTION
 # ============================================================
 
-random.seed(SEED)
-np.random.seed(SEED)
-torch.manual_seed(SEED)
+def train_model():
 
-if torch.cuda.is_available():
-    torch.cuda.manual_seed_all(SEED)
+    # --------------------------------------------------------
+    # SEED
+    # --------------------------------------------------------
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
+    random.seed(SEED)
+    np.random.seed(SEED)
+    torch.manual_seed(SEED)
 
-use_fp16 = device == "cuda" and DTYPE == "float16"
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(SEED)
 
-if use_fp16:
-    amp_dtype = torch.float16
-else:
-    amp_dtype = torch.float32
+    # --------------------------------------------------------
+    # MODEL CONFIGURATION
+    # --------------------------------------------------------
 
-scaler = torch.amp.GradScaler(
-    "cuda",
-    enabled=use_fp16
-)
+    config = ModelConfig()
 
-print("=" * 65)
-print("5555LM SFT")
-print("=" * 65)
+    config.block_size = BLOCK_SIZE
 
-print("Device:", device)
-print("Epochs:", EPOCHS)
-print("Context:", BLOCK_SIZE)
-print("Batch size:", BATCH_SIZE)
-print("Gradient accumulation:", GRAD_ACCUM)
-print("Effective batch:", BATCH_SIZE * GRAD_ACCUM)
+    # --------------------------------------------------------
+    # DEVICE AND DTYPE
+    # --------------------------------------------------------
 
-
-# ============================================================
-# DATASET LOADING
-# ============================================================
-
-print("\nLoading datasets...")
-
-train_data = np.memmap(
-    TRAIN_PATH,
-    dtype=np.uint16,
-    mode="r"
-)
-
-val_data = np.memmap(
-    VAL_PATH,
-    dtype=np.uint16,
-    mode="r"
-)
-
-print("Train tokens:", len(train_data))
-print("Validation tokens:", len(val_data))
-
-if len(train_data) <= BLOCK_SIZE:
-    raise ValueError("Training dataset is too small.")
-
-if len(val_data) <= BLOCK_SIZE:
-    raise ValueError("Validation dataset is too small.")
-
-
-# ============================================================
-# EPOCH SAMPLER
-# ============================================================
-
-# Each window has 256 input tokens and 256 next-token targets.
-#
-# Window starts:
-# 0, 256, 512, 768, ...
-#
-# This makes each epoch a shuffled pass through the training
-# token stream, rather than random sampling with replacement.
-
-window_starts = np.arange(
-    0,
-    len(train_data) - BLOCK_SIZE,
-    BLOCK_SIZE,
-    dtype=np.int64
-)
-
-NUM_WINDOWS = len(window_starts)
-
-# Discard at most BATCH_SIZE - 1 windows per epoch.
-NUM_BATCHES_PER_EPOCH = NUM_WINDOWS // BATCH_SIZE
-
-if NUM_BATCHES_PER_EPOCH == 0:
-    raise ValueError("Not enough training windows for one batch.")
-
-# Number of optimizer updates in one epoch.
-STEPS_PER_EPOCH = math.ceil(
-    NUM_BATCHES_PER_EPOCH / GRAD_ACCUM
-)
-
-TOTAL_STEPS = EPOCHS * STEPS_PER_EPOCH
-
-WARMUP_STEPS = max(
-    1,
-    int(TOTAL_STEPS * WARMUP_RATIO)
-)
-
-print("\nEpoch sampler:")
-print("Training windows:", NUM_WINDOWS)
-print("Batches per epoch:", NUM_BATCHES_PER_EPOCH)
-print("Optimizer steps per epoch:", STEPS_PER_EPOCH)
-print("Total optimizer steps:", TOTAL_STEPS)
-print("Total planned epochs:", EPOCHS)
-
-print(
-    "Windows discarded per epoch:",
-    NUM_WINDOWS - NUM_BATCHES_PER_EPOCH * BATCH_SIZE
-)
-
-
-def get_epoch_order(epoch):
-    """
-    Deterministic shuffle.
-
-    Reconstructing the same epoch produces the same order.
-    This allows exact position-based resume without storing
-    a potentially large permutation inside every checkpoint.
-    """
-
-    rng = np.random.default_rng(SEED + epoch)
-
-    return rng.permutation(window_starts)
-
-
-def get_train_batch(epoch_order, batch_index):
-    """
-    Fetch one batch of actual token windows from train_sft.bin.
-    """
-
-    start = batch_index * BATCH_SIZE
-
-    selected = epoch_order[start:start + BATCH_SIZE]
-
-    x = np.empty(
-        (BATCH_SIZE, BLOCK_SIZE),
-        dtype=np.int64
+    device = (
+        "cuda"
+        if getattr(config, "device", "cuda") == "cuda"
+        and torch.cuda.is_available()
+        else "cpu"
     )
 
-    y = np.empty(
-        (BATCH_SIZE, BLOCK_SIZE),
-        dtype=np.int64
+    dtype_map = {
+        "float16": torch.float16,
+        "bfloat16": torch.bfloat16,
+        "float32": torch.float32,
+    }
+
+    dtype = dtype_map[DTYPE]
+
+    if device == "cpu":
+        dtype = torch.float32
+
+    amp = device == "cuda" and dtype != torch.float32
+
+    scaler = torch.amp.GradScaler(
+        "cuda",
+        enabled=amp and dtype == torch.float16
     )
 
-    for i, pos in enumerate(selected):
-        pos = int(pos)
+    def autocast():
 
-        x[i] = train_data[pos:pos + BLOCK_SIZE]
+        return torch.autocast(
+            device_type=device,
+            dtype=dtype,
+            enabled=amp
+        )
 
-        y[i] = train_data[
-            pos + 1:pos + BLOCK_SIZE + 1
-        ]
+    # --------------------------------------------------------
+    # TOKENIZER
+    # --------------------------------------------------------
 
-    x = torch.from_numpy(x).to(device)
-    y = torch.from_numpy(y).to(device)
+    print("\nLoading tokenizer...")
 
-    return x, y
-
-
-# ============================================================
-# VALIDATION SAMPLER
-# ============================================================
-
-# Validation uses random windows from val_sft.bin.
-# These batches are used only for evaluation.
-
-val_rng = np.random.default_rng(SEED + 999999)
-
-
-def get_val_batch():
-    max_start = len(val_data) - BLOCK_SIZE - 1
-
-    starts = val_rng.integers(
-        0,
-        max_start + 1,
-        size=BATCH_SIZE
+    tokenizer = Tokenizer.from_file(
+        str(config.tokenizer_path)
     )
 
-    x = np.empty(
-        (BATCH_SIZE, BLOCK_SIZE),
-        dtype=np.int64
+    print("Tokenizer loaded.")
+
+    # --------------------------------------------------------
+    # DATASETS
+    # --------------------------------------------------------
+
+    print("\nLoading datasets...")
+
+    train_data = np.memmap(
+        TRAIN_PATH,
+        dtype=np.uint16,
+        mode="r"
     )
 
-    y = np.empty(
-        (BATCH_SIZE, BLOCK_SIZE),
-        dtype=np.int64
+    val_data = np.memmap(
+        VAL_PATH,
+        dtype=np.uint16,
+        mode="r"
     )
 
-    for i, pos in enumerate(starts):
-        pos = int(pos)
+    # Number of complete non-overlapping context windows.
+    train_windows = (len(train_data) - 1) // BLOCK_SIZE
+    val_windows = (len(val_data) - 1) // BLOCK_SIZE
 
-        x[i] = val_data[pos:pos + BLOCK_SIZE]
+    if train_windows <= 0 or val_windows <= 0:
+        raise RuntimeError(
+            "Training or validation dataset is too small."
+        )
 
-        y[i] = val_data[
-            pos + 1:pos + BLOCK_SIZE + 1
-        ]
+    WINDOWS_PER_STEP = BATCH_SIZE * GRAD_ACCUM
 
-    return (
-        torch.from_numpy(x).to(device),
-        torch.from_numpy(y).to(device)
+    STEPS_PER_EPOCH = train_windows // WINDOWS_PER_STEP
+
+    if STEPS_PER_EPOCH <= 0:
+        raise RuntimeError(
+            "Not enough training windows for one optimizer step."
+        )
+
+    TOTAL_STEPS = STEPS_PER_EPOCH * EPOCHS
+
+    WARMUP_STEPS = max(
+        1,
+        int(TOTAL_STEPS * WARMUP_RATIO)
     )
 
+    print(f"Train tokens: {len(train_data):,}")
+    print(f"Validation tokens: {len(val_data):,}")
 
-# ============================================================
-# CONFIGURATION FROM BASE CHECKPOINT
-# ============================================================
+    print(f"Train windows: {train_windows:,}")
+    print(f"Validation windows: {val_windows:,}")
 
-print("\nLoading base checkpoint...")
+    print(f"Windows per optimizer step: {WINDOWS_PER_STEP:,}")
+    print(f"Steps per epoch: {STEPS_PER_EPOCH:,}")
+    print(f"Total training steps: {TOTAL_STEPS:,}")
+    print(f"Warmup steps: {WARMUP_STEPS:,}")
 
-base_checkpoint = torch.load(
-    BASE_CHECKPOINT,
-    map_location="cpu",
-    weights_only=False
-)
+    # --------------------------------------------------------
+    # DATASET POSITIONS
+    # --------------------------------------------------------
 
-saved_config = base_checkpoint.get("config", {})
+    train_position = 0
+    val_position = 0
 
-if is_dataclass(saved_config):
-    saved_config = asdict(saved_config)
-elif not isinstance(saved_config, dict):
-    saved_config = vars(saved_config)
+    epoch = 0
+    completed_steps = 0
 
-config = ModelConfig()
+    # Separate cursor for training evaluation.
+    eval_train_position = 0
 
-for key, value in saved_config.items():
-    if hasattr(config, key):
-        setattr(config, key, value)
+    # --------------------------------------------------------
+    # SEQUENTIAL TRAINING BATCHES
+    # --------------------------------------------------------
 
-# Preserve the pretrained positional embedding size.
-if config.block_size != BLOCK_SIZE:
-    raise ValueError(
-        f"Base checkpoint block_size is {config.block_size}, "
-        f"but SFT BLOCK_SIZE is {BLOCK_SIZE}. "
-        "Do not silently change the positional embedding size."
+    def get_train_batch():
+
+        nonlocal train_position
+
+        if (
+            train_position
+            + BATCH_SIZE * BLOCK_SIZE
+            > train_windows * BLOCK_SIZE
+        ):
+            raise RuntimeError(
+                "Training position exceeded the current epoch."
+            )
+
+        starts = (
+            train_position
+            + np.arange(BATCH_SIZE) * BLOCK_SIZE
+        )
+
+        batch_x = np.stack([
+            train_data[
+                int(pos):int(pos) + BLOCK_SIZE
+            ]
+            for pos in starts
+        ])
+
+        batch_y = np.stack([
+            train_data[
+                int(pos) + 1:int(pos) + BLOCK_SIZE + 1
+            ]
+            for pos in starts
+        ])
+
+        train_position += BATCH_SIZE * BLOCK_SIZE
+
+        X = torch.from_numpy(
+            batch_x.astype(np.int64)
+        ).to(device)
+
+        Y = torch.from_numpy(
+            batch_y.astype(np.int64)
+        ).to(device)
+
+        return X, Y
+
+    # --------------------------------------------------------
+    # EVALUATION BATCHES
+    # --------------------------------------------------------
+
+    def get_eval_batch(split):
+
+        nonlocal val_position, eval_train_position
+
+        data = (
+            train_data
+            if split == "train"
+            else val_data
+        )
+
+        windows = (
+            train_windows
+            if split == "train"
+            else val_windows
+        )
+
+        position = (
+            eval_train_position
+            if split == "train"
+            else val_position
+        )
+
+        starts = []
+
+        for _ in range(BATCH_SIZE):
+
+            if position + BLOCK_SIZE >= windows * BLOCK_SIZE:
+                position = 0
+
+            starts.append(position)
+            position += BLOCK_SIZE
+
+        batch_x = np.stack([
+            data[
+                pos:pos + BLOCK_SIZE
+            ]
+            for pos in starts
+        ])
+
+        batch_y = np.stack([
+            data[
+                pos + 1:pos + BLOCK_SIZE + 1
+            ]
+            for pos in starts
+        ])
+
+        if split == "train":
+            eval_train_position = position
+        else:
+            val_position = position
+
+        X = torch.from_numpy(
+            batch_x.astype(np.int64)
+        ).to(device)
+
+        Y = torch.from_numpy(
+            batch_y.astype(np.int64)
+        ).to(device)
+
+        return X, Y
+
+    # --------------------------------------------------------
+    # MODEL
+    # --------------------------------------------------------
+
+    print("\nBuilding model...")
+
+    raw_model = Model(config).to(device)
+
+    # --------------------------------------------------------
+    # LOAD BASE CHECKPOINT
+    # --------------------------------------------------------
+
+    print("\nLoading base checkpoint...")
+
+    if not os.path.isfile(BASE_CHECKPOINT):
+        raise FileNotFoundError(BASE_CHECKPOINT)
+
+    try:
+        base = torch.load(
+            BASE_CHECKPOINT,
+            map_location="cpu",
+            weights_only=False
+        )
+    except TypeError:
+        base = torch.load(
+            BASE_CHECKPOINT,
+            map_location="cpu"
+        )
+
+    if isinstance(base, dict):
+
+        if "model_state_dict" in base:
+            base_state = base["model_state_dict"]
+
+        elif "state_dict" in base:
+            base_state = base["state_dict"]
+
+        elif "model" in base and isinstance(base["model"], dict):
+            base_state = base["model"]
+
+        else:
+            # Supports a checkpoint containing a raw state dict.
+            base_state = base
+
+    else:
+        raise RuntimeError(
+            "Unsupported base checkpoint format."
+        )
+
+    # Remove torch.compile prefix if present.
+    cleaned_state = {}
+
+    for key, value in base_state.items():
+
+        if key.startswith("_orig_mod."):
+            key = key[len("_orig_mod."):]
+
+        cleaned_state[key] = value
+
+    raw_model.load_state_dict(
+        cleaned_state,
+        strict=True
     )
 
-config.device = device
-config.dtype = DTYPE
-config.compile = False
+    del base
+    del base_state
+    del cleaned_state
 
-print("Model configuration loaded.")
-print("Layers:", config.n_layer)
-print("Embedding:", config.n_embd)
-print("Vocabulary:", config.vocab_size)
-print("Block size:", config.block_size)
-print("MTP heads:", getattr(config, "mtp_num_heads", 0))
+    print("Base model loaded successfully.")
 
+    # --------------------------------------------------------
+    # OPTIMIZER
+    # --------------------------------------------------------
 
-# ============================================================
-# MODEL
-# ============================================================
-
-print("\nBuilding model...")
-
-model = Model(config).to(device)
-
-# Support common checkpoint key names.
-base_state = (
-    base_checkpoint.get("model_state_dict")
-    or base_checkpoint.get("model")
-    or base_checkpoint.get("state_dict")
-)
-
-if base_state is None:
-    raise KeyError(
-        "Could not find model weights in the base checkpoint. "
-        "Expected model_state_dict, model, or state_dict."
+    optimizer = torch.optim.AdamW(
+        raw_model.parameters(),
+        lr=LEARNING_RATE,
+        betas=(0.9, 0.95),
+        weight_decay=WEIGHT_DECAY
     )
 
-# Remove torch.compile prefixes if present.
-clean_state = {}
+    # --------------------------------------------------------
+    # MODEL COMPILATION
+    # --------------------------------------------------------
 
-for key, value in base_state.items():
-    if key.startswith("_orig_mod."):
-        key = key[len("_orig_mod."):]
-
-    clean_state[key] = value
-
-model.load_state_dict(clean_state, strict=True)
-
-del base_state
-del clean_state
-del base_checkpoint
-
-# Full fine-tuning.
-for parameter in model.parameters():
-    parameter.requires_grad = True
-
-num_params = sum(
-    p.numel() for p in model.parameters()
-)
-
-print("Parameters:", f"{num_params:,}")
-print("Model loaded from pretrained checkpoint.")
-
-
-# ============================================================
-# OPTIMIZER
-# ============================================================
-
-optimizer = torch.optim.AdamW(
-    model.parameters(),
-    lr=LEARNING_RATE,
-    betas=(0.9, 0.95),
-    weight_decay=WEIGHT_DECAY,
-    eps=1e-8
-)
-
-
-# ============================================================
-# LEARNING RATE SCHEDULE
-# ============================================================
-
-def get_lr(step):
-
-    if step < WARMUP_STEPS:
-        return LEARNING_RATE * (step + 1) / WARMUP_STEPS
-
-    if step >= TOTAL_STEPS:
-        return MIN_LR
-
-    progress = (
-        step - WARMUP_STEPS
-    ) / max(1, TOTAL_STEPS - WARMUP_STEPS)
-
-    progress = min(max(progress, 0.0), 1.0)
-
-    cosine = 0.5 * (
-        1.0 + math.cos(math.pi * progress)
+    compile_enabled = (
+        getattr(config, "compile", False)
+        and device == "cuda"
     )
 
-    return MIN_LR + cosine * (
-        LEARNING_RATE - MIN_LR
-    )
+    model = raw_model
 
+    if compile_enabled:
 
-# ============================================================
-# CHECKPOINT STATE
-# ============================================================
+        print("\nCompiling model...")
 
-# epoch:
-#   The zero-based epoch currently being trained.
-#
-# next_batch_idx:
-#   The next batch to process in that epoch.
-#
-# global_step:
-#   Number of completed optimizer updates.
+        model = torch.compile(raw_model)
 
-current_epoch = 0
-next_batch_idx = 0
-global_step = 0
+    # --------------------------------------------------------
+    # CHECKPOINT SAVE
+    # --------------------------------------------------------
 
-best_val_loss = float("inf")
-tokens_seen = 0
+    def atomic_save(data, destination):
 
+        temporary = destination.with_name(
+            destination.name + ".tmp"
+        )
 
-def save_checkpoint(path):
+        torch.save(data, temporary)
 
-    checkpoint = {
-        "model_state_dict": model.state_dict(),
-        "optimizer_state_dict": optimizer.state_dict(),
-        "scaler_state_dict": scaler.state_dict(),
+        os.replace(
+            temporary,
+            destination
+        )
 
-        "epoch": current_epoch,
-        "next_batch_idx": next_batch_idx,
-        "global_step": global_step,
+    # --------------------------------------------------------
+    # CONFIGURATION SNAPSHOT
+    # --------------------------------------------------------
 
-        "best_val_loss": best_val_loss,
-        "tokens_seen": tokens_seen,
+    def get_training_config():
 
-        "config": asdict(config) if is_dataclass(config) else vars(config),
-
-        "training_settings": {
+        return {
+            "base_checkpoint": BASE_CHECKPOINT,
+            "train_path": TRAIN_PATH,
+            "val_path": VAL_PATH,
             "epochs": EPOCHS,
             "block_size": BLOCK_SIZE,
             "batch_size": BATCH_SIZE,
@@ -451,17 +468,23 @@ def save_checkpoint(path):
             "learning_rate": LEARNING_RATE,
             "min_lr": MIN_LR,
             "warmup_ratio": WARMUP_RATIO,
+            "weight_decay": WEIGHT_DECAY,
+            "grad_clip": GRAD_CLIP,
+            "eval_interval": EVAL_INTERVAL,
+            "eval_iters": EVAL_ITERS,
             "seed": SEED,
-        },
+            "dtype": DTYPE,
+            "special_tokens": SPECIAL_TOKENS,
+            "total_steps": TOTAL_STEPS,
+        }
 
-        "dataset": {
-            "train_path": TRAIN_PATH,
-            "val_path": VAL_PATH,
-            "train_tokens": len(train_data),
-            "val_tokens": len(val_data),
-        },
+    # --------------------------------------------------------
+    # RNG STATE
+    # --------------------------------------------------------
 
-        "rng_state": {
+    def get_rng_state():
+
+        return {
             "python": random.getstate(),
             "numpy": np.random.get_state(),
             "torch": torch.get_rng_state(),
@@ -469,331 +492,765 @@ def save_checkpoint(path):
                 torch.cuda.get_rng_state_all()
                 if torch.cuda.is_available()
                 else None
-            ),
-            "val_rng": val_rng.bit_generator.state,
+            )
         }
-    }
 
-    temporary_path = str(path) + ".tmp"
+    def restore_rng_state(state):
 
-    torch.save(checkpoint, temporary_path)
+        if "python" in state:
+            random.setstate(state["python"])
 
-    os.replace(temporary_path, path)
+        if "numpy" in state:
+            np.random.set_state(state["numpy"])
 
+        if "torch" in state:
+            torch.set_rng_state(state["torch"])
 
-def load_resume_checkpoint(path):
+        if (
+            torch.cuda.is_available()
+            and state.get("cuda") is not None
+        ):
+            torch.cuda.set_rng_state_all(state["cuda"])
 
-    global current_epoch
-    global next_batch_idx
-    global global_step
-    global best_val_loss
-    global tokens_seen
+    # --------------------------------------------------------
+    # FULL CHECKPOINT SAVE
+    # --------------------------------------------------------
 
-    print("\nResuming SFT checkpoint:")
-    print(path)
+    best_val_loss = float("inf")
 
-    checkpoint = torch.load(
-        path,
-        map_location=device,
-        weights_only=False
-    )
+    def save_latest():
 
-    # Verify that the saved checkpoint belongs to this dataset
-    # and training configuration.
-    saved_dataset = checkpoint["dataset"]
-    saved_settings = checkpoint["training_settings"]
+        checkpoint = {
 
-    if saved_dataset["train_tokens"] != len(train_data):
-        raise ValueError("Training dataset length has changed.")
+            "step": completed_steps,
+            "epoch": epoch,
 
-    if saved_dataset["val_tokens"] != len(val_data):
-        raise ValueError("Validation dataset length has changed.")
+            "model_state_dict": raw_model.state_dict(),
 
-    expected_settings = {
-        "block_size": BLOCK_SIZE,
-        "batch_size": BATCH_SIZE,
-        "grad_accum": GRAD_ACCUM,
-        "seed": SEED,
-    }
+            "optimizer_state_dict": optimizer.state_dict(),
 
-    for key, expected in expected_settings.items():
-        if saved_settings[key] != expected:
-            raise ValueError(
-                f"Resume configuration mismatch: {key}. "
-                f"Checkpoint={saved_settings[key]}, "
-                f"Current={expected}"
+            "scaler_state_dict": scaler.state_dict(),
+
+            "train_position": train_position,
+            "val_position": val_position,
+
+            "best_val_loss": best_val_loss,
+
+            "train_dataset_length": len(train_data),
+            "val_dataset_length": len(val_data),
+
+            "train_dataset_path": TRAIN_PATH,
+            "val_dataset_path": VAL_PATH,
+
+            "base_checkpoint": BASE_CHECKPOINT,
+
+            "config": get_training_config(),
+
+            "rng_state": get_rng_state(),
+        }
+
+        atomic_save(
+            checkpoint,
+            LATEST_CHECKPOINT
+        )
+
+        print(
+            f"Saved latest checkpoint | "
+            f"Step {completed_steps} | "
+            f"Epoch {epoch + 1}/{EPOCHS}"
+        )
+
+    # --------------------------------------------------------
+    # BEST CHECKPOINT SAVE
+    # --------------------------------------------------------
+
+    def save_best(loss):
+
+        checkpoint = {
+
+            "step": completed_steps,
+            "epoch": epoch,
+
+            "model_state_dict": raw_model.state_dict(),
+
+            "best_val_loss": float(loss),
+
+            "config": get_training_config(),
+
+            "special_tokens": SPECIAL_TOKENS,
+        }
+
+        atomic_save(
+            checkpoint,
+            BEST_CHECKPOINT
+        )
+
+        print(
+            f"Saved best model | "
+            f"Validation loss: {loss:.6f}"
+        )
+
+    # --------------------------------------------------------
+    # CHECKPOINT RESUME
+    # --------------------------------------------------------
+
+    def load_latest():
+
+        nonlocal completed_steps
+        nonlocal epoch
+        nonlocal train_position
+        nonlocal val_position
+        nonlocal best_val_loss
+
+        print("\nLoading SFT checkpoint...")
+
+        try:
+            checkpoint = torch.load(
+                LATEST_CHECKPOINT,
+                map_location="cpu",
+                weights_only=False
+            )
+        except TypeError:
+            checkpoint = torch.load(
+                LATEST_CHECKPOINT,
+                map_location="cpu"
             )
 
-    model.load_state_dict(
-        checkpoint["model_state_dict"],
-        strict=True
-    )
+        # Validate datasets.
+        if checkpoint["train_dataset_length"] != len(train_data):
+            raise RuntimeError(
+                "Training dataset length changed."
+            )
 
-    optimizer.load_state_dict(
-        checkpoint["optimizer_state_dict"]
-    )
+        if checkpoint["val_dataset_length"] != len(val_data):
+            raise RuntimeError(
+                "Validation dataset length changed."
+            )
 
-    scaler.load_state_dict(
-        checkpoint["scaler_state_dict"]
-    )
+        if checkpoint["train_dataset_path"] != TRAIN_PATH:
+            raise RuntimeError(
+                "Training dataset path changed."
+            )
 
-    current_epoch = checkpoint["epoch"]
-    next_batch_idx = checkpoint["next_batch_idx"]
-    global_step = checkpoint["global_step"]
+        if checkpoint["val_dataset_path"] != VAL_PATH:
+            raise RuntimeError(
+                "Validation dataset path changed."
+            )
 
-    best_val_loss = checkpoint["best_val_loss"]
-    tokens_seen = checkpoint["tokens_seen"]
+        if checkpoint["base_checkpoint"] != BASE_CHECKPOINT:
+            raise RuntimeError(
+                "Base checkpoint path differs."
+            )
 
-    rng = checkpoint["rng_state"]
+        saved_config = checkpoint["config"]
 
-    random.setstate(rng["python"])
-    np.random.set_state(rng["numpy"])
-    torch.set_rng_state(rng["torch"])
+        expected_config = get_training_config()
 
-    if torch.cuda.is_available() and rng["cuda"] is not None:
-        torch.cuda.set_rng_state_all(rng["cuda"])
+        for key, value in expected_config.items():
 
-    val_rng.bit_generator.state = rng["val_rng"]
-
-    if current_epoch > EPOCHS:
-        raise ValueError("Checkpoint epoch exceeds requested EPOCHS.")
-
-    if next_batch_idx > NUM_BATCHES_PER_EPOCH:
-        raise ValueError("Invalid next_batch_idx in checkpoint.")
-
-    print("Resumed epoch:", current_epoch + 1)
-    print("Next batch:", next_batch_idx)
-    print("Global step:", global_step)
-    print("Tokens seen:", f"{tokens_seen:,}")
-
-
-# ============================================================
-# RESUME OR START FRESH
-# ============================================================
-
-if LATEST_CHECKPOINT.exists():
-    load_resume_checkpoint(LATEST_CHECKPOINT)
-else:
-    print("\nStarting fresh from base checkpoint.")
-
-
-# ============================================================
-# EVALUATION
-# ============================================================
-
-@torch.no_grad()
-def estimate_loss():
-
-    model.eval()
-
-    results = {}
-
-    for split in ("train", "val"):
-
-        losses = []
-
-        for _ in range(EVAL_ITERS):
-
-            if split == "train":
-                # Evaluation only: random training windows.
-                # This does not modify the epoch sampler.
-                max_start = len(train_data) - BLOCK_SIZE - 1
-
-                starts = np.random.randint(
-                    0,
-                    max_start + 1,
-                    size=BATCH_SIZE
+            if saved_config.get(key) != value:
+                raise RuntimeError(
+                    f"SFT configuration changed: {key}"
                 )
 
-                x = np.empty(
-                    (BATCH_SIZE, BLOCK_SIZE),
-                    dtype=np.int64
+        if checkpoint.get("special_tokens") is not None:
+            if checkpoint["special_tokens"] != SPECIAL_TOKENS:
+                raise RuntimeError(
+                    "Special token IDs changed."
                 )
 
-                y = np.empty(
-                    (BATCH_SIZE, BLOCK_SIZE),
-                    dtype=np.int64
+        raw_model.load_state_dict(
+            checkpoint["model_state_dict"],
+            strict=True
+        )
+
+        optimizer.load_state_dict(
+            checkpoint["optimizer_state_dict"]
+        )
+
+        scaler.load_state_dict(
+            checkpoint["scaler_state_dict"]
+        )
+
+        completed_steps = int(checkpoint["step"])
+        epoch = int(checkpoint["epoch"])
+
+        train_position = int(
+            checkpoint["train_position"]
+        )
+
+        val_position = int(
+            checkpoint["val_position"]
+        )
+
+        best_val_loss = float(
+            checkpoint["best_val_loss"]
+        )
+
+        if not 0 <= epoch <= EPOCHS:
+            raise RuntimeError("Invalid saved epoch.")
+
+        if not 0 <= completed_steps <= TOTAL_STEPS:
+            raise RuntimeError("Invalid saved step.")
+
+        if not 0 <= train_position <= train_windows * BLOCK_SIZE:
+            raise RuntimeError("Invalid training position.")
+
+        if not 0 <= val_position < val_windows * BLOCK_SIZE:
+            raise RuntimeError("Invalid validation position.")
+
+        if checkpoint.get("rng_state") is not None:
+            restore_rng_state(checkpoint["rng_state"])
+
+        print("SFT checkpoint restored.")
+
+        print(f"Step: {completed_steps}/{TOTAL_STEPS}")
+        print(f"Epoch: {epoch + 1}/{EPOCHS}")
+
+        print(f"Train position: {train_position:,}")
+        print(f"Val position: {val_position:,}")
+
+        print(f"Best validation loss: {best_val_loss:.6f}")
+
+        del checkpoint
+
+    # --------------------------------------------------------
+    # EVALUATION
+    # --------------------------------------------------------
+
+    @torch.inference_mode()
+    def estimate_loss():
+
+        model.eval()
+
+        results = {}
+
+        for split in ("train", "val"):
+
+            total = 0.0
+            total_main = 0.0
+
+            for _ in range(EVAL_ITERS):
+
+                X, Y = get_eval_batch(split)
+
+                with autocast():
+
+                    _, loss, main, mtp = model(X, Y)
+
+                total += loss.item()
+
+                total_main += main.item()
+
+            results[split] = (
+                total / EVAL_ITERS,
+                total_main / EVAL_ITERS
+            )
+
+        model.train()
+
+        return results
+
+    # --------------------------------------------------------
+    # TEXT GENERATION
+    # --------------------------------------------------------
+
+    @torch.inference_mode()
+    def generate_text(
+        prompt_ids,
+        max_new_tokens=MAX_NEW_TOKENS
+    ):
+
+        model.eval()
+
+        ids = torch.tensor(
+            prompt_ids,
+            dtype=torch.long,
+            device=device
+        ).unsqueeze(0)
+
+        generated = []
+
+        for _ in range(max_new_tokens):
+
+            idx = ids[:, -BLOCK_SIZE:]
+
+            with autocast():
+
+                output = model(idx)
+
+            logits = (
+                output[0]
+                if isinstance(output, tuple)
+                else output
+            )
+
+            logits = logits[:, -1, :].float()
+
+            logits = logits / max(TEMPERATURE, 1e-5)
+
+            if TOP_K > 0:
+
+                k = min(TOP_K, logits.size(-1))
+
+                threshold = torch.topk(
+                    logits,
+                    k,
+                    dim=-1
+                ).values[:, -1:]
+
+                logits = logits.masked_fill(
+                    logits < threshold,
+                    float("-inf")
                 )
 
-                for i, pos in enumerate(starts):
-                    pos = int(pos)
-                    x[i] = train_data[pos:pos + BLOCK_SIZE]
-                    y[i] = train_data[
-                        pos + 1:pos + BLOCK_SIZE + 1
-                    ]
+            probabilities = torch.softmax(
+                logits,
+                dim=-1
+            )
 
-                x = torch.from_numpy(x).to(device)
-                y = torch.from_numpy(y).to(device)
+            next_token = torch.multinomial(
+                probabilities,
+                num_samples=1
+            )
 
-            else:
-                x, y = get_val_batch()
+            token_id = int(next_token.item())
 
-            with torch.autocast(
-                device_type="cuda",
-                dtype=amp_dtype,
-                enabled=use_fp16
-            ):
-                _, loss, main_loss, mtp_loss = model(x, y)
+            generated.append(token_id)
 
-            losses.append(loss.item())
+            ids = torch.cat(
+                (ids, next_token),
+                dim=1
+            )
 
-        results[split] = float(np.mean(losses))
+            # Stop at assistant turn end.
+            if token_id == LM_END:
+                break
+
+        decoded = tokenizer.decode(
+            ids[0].tolist()
+        )
+
+        model.train()
+
+        return decoded
+
+    # --------------------------------------------------------
+    # GENERATION SAMPLES
+    # --------------------------------------------------------
+
+    @torch.inference_mode()
+    def sample_text(split, count=NUM_SAMPLES):
+
+        data = (
+            train_data
+            if split == "train"
+            else val_data
+        )
+
+        samples = []
+
+        model.eval()
+
+        for _ in range(count):
+
+            max_start = len(data) - PROMPT_TOKENS - 1
+
+            start = np.random.randint(
+                0,
+                max(1, max_start)
+            )
+
+            prompt = data[
+                start:start + PROMPT_TOKENS
+            ].astype(np.int64).tolist()
+
+            generated = generate_text(
+                prompt,
+                MAX_NEW_TOKENS
+            )
+
+            samples.append(generated)
+
+        model.train()
+
+        return samples
+
+    # --------------------------------------------------------
+    # TRAINING INFORMATION
+    # --------------------------------------------------------
+
+    params = sum(
+        p.numel()
+        for p in raw_model.parameters()
+    )
+
+    tokens_per_step = (
+        BATCH_SIZE * GRAD_ACCUM * BLOCK_SIZE
+    )
+
+    print("\n=======================================================")
+    print("5555LM SFT")
+    print("=======================================================")
+
+    print(f"Base checkpoint: {BASE_CHECKPOINT}")
+    print(f"Parameters: {params:,}")
+
+    print(f"Device: {device} | dtype: {dtype}")
+    print(f"Compile: {compile_enabled}")
+
+    print(f"Epochs: {EPOCHS}")
+    print(f"Context: {BLOCK_SIZE}")
+
+    print(f"Batch size: {BATCH_SIZE}")
+    print(f"Gradient accumulation: {GRAD_ACCUM}")
+    print(f"Effective batch: {BATCH_SIZE * GRAD_ACCUM}")
+
+    print(f"Tokens per optimizer step: {tokens_per_step:,}")
+
+    print(f"Learning rate: {LEARNING_RATE:.2e}")
+    print(f"Minimum LR: {MIN_LR:.2e}")
+
+    print(f"Warmup steps: {WARMUP_STEPS}")
+    print(f"Total steps: {TOTAL_STEPS}")
+
+    print(f"Special tokens: {SPECIAL_TOKENS}")
+
+    print(f"Train tokens: {len(train_data):,}")
+    print(f"Validation tokens: {len(val_data):,}")
+
+    if device == "cuda":
+
+        print(f"GPU: {torch.cuda.get_device_name()}")
+
+        print(
+            f"VRAM: "
+            f"{torch.cuda.get_device_properties(0).total_memory / 1024**3:.2f} GB"
+        )
+
+    # --------------------------------------------------------
+    # RESUME OR START
+    # --------------------------------------------------------
+
+    if LATEST_CHECKPOINT.exists():
+
+        load_latest()
+
+        print("\nResuming SFT training.")
+
+    else:
+
+        print("\nStarting fresh SFT from base checkpoint.")
+
+    # --------------------------------------------------------
+    # FINISHED CHECK
+    # --------------------------------------------------------
+
+    if completed_steps >= TOTAL_STEPS:
+
+        print("\nSFT training already completed.")
+
+        print(f"Best validation loss: {best_val_loss:.6f}")
+
+        return raw_model, config
+
+    # --------------------------------------------------------
+    # TRAINING
+    # --------------------------------------------------------
+
+    start_time = time.time()
+
+    optimizer.zero_grad(set_to_none=True)
 
     model.train()
 
-    return results
-
-
-# ============================================================
-# TRAINING
-# ============================================================
-
-print("\n" + "=" * 65)
-print("STARTING SFT")
-print("=" * 65)
-
-model.train()
-
-while current_epoch < EPOCHS:
-
-    epoch_order = get_epoch_order(current_epoch)
-
-    # If resuming, start at the exact next unprocessed batch.
-    batch_idx = next_batch_idx
-
-    print(
-        f"\nEpoch {current_epoch + 1}/{EPOCHS} "
-        f"| Starting batch {batch_idx}/{NUM_BATCHES_PER_EPOCH}"
+    progress_bar = tqdm(
+        range(completed_steps + 1, TOTAL_STEPS + 1),
+        initial=completed_steps,
+        total=TOTAL_STEPS,
+        desc="SFT Training"
     )
 
-    while batch_idx < NUM_BATCHES_PER_EPOCH:
+    for step in progress_bar:
 
-        # Handle a final partial accumulation group correctly.
-        group_size = min(
-            GRAD_ACCUM,
-            NUM_BATCHES_PER_EPOCH - batch_idx
+        # ----------------------------------------------------
+        # Epoch position
+        # ----------------------------------------------------
+
+        step_in_epoch = (
+            completed_steps % STEPS_PER_EPOCH
         )
 
-        optimizer.zero_grad(set_to_none=True)
+        if step_in_epoch == 0:
 
-        group_loss = 0.0
+            if train_position != 0 and epoch < EPOCHS:
+                train_position = 0
 
-        for micro_idx in range(group_size):
+            epoch = completed_steps // STEPS_PER_EPOCH
 
-            x, y = get_train_batch(
-                epoch_order,
-                batch_idx + micro_idx
+        # ----------------------------------------------------
+        # Learning rate schedule
+        # ----------------------------------------------------
+
+        if step <= WARMUP_STEPS:
+
+            lr = (
+                LEARNING_RATE
+                * step
+                / WARMUP_STEPS
             )
 
-            with torch.autocast(
-                device_type="cuda",
-                dtype=amp_dtype,
-                enabled=use_fp16
-            ):
-                _, loss, main_loss, mtp_loss = model(x, y)
+        else:
 
-                # Divide by actual number of microbatches
-                # in this optimizer update.
-                scaled_loss = loss / group_size
+            progress = (
+                step - WARMUP_STEPS
+            ) / max(
+                1,
+                TOTAL_STEPS - WARMUP_STEPS
+            )
+
+            progress = min(progress, 1.0)
+
+            lr = MIN_LR + (
+                LEARNING_RATE - MIN_LR
+            ) * (
+                1 + math.cos(math.pi * progress)
+            ) / 2
+
+        for group in optimizer.param_groups:
+            group["lr"] = lr
+
+        if device == "cuda":
+            torch.cuda.reset_peak_memory_stats()
+
+        total_loss = 0.0
+        main_loss = 0.0
+        mtp_loss = 0.0
+
+        step_start = time.time()
+
+        # ----------------------------------------------------
+        # Gradient accumulation
+        # ----------------------------------------------------
+
+        for _ in range(GRAD_ACCUM):
+
+            X, Y = get_train_batch()
+
+            with autocast():
+
+                _, loss, main, mtp = model(X, Y)
+
+                scaled_loss = loss / GRAD_ACCUM
 
             scaler.scale(scaled_loss).backward()
 
-            group_loss += loss.item()
+            total_loss += loss.detach().item()
+            main_loss += main.detach().item()
 
-        # Update weights once per accumulation group.
-        scaler.unscale_(optimizer)
+            if mtp is not None:
+                mtp_loss += mtp.detach().item()
 
-        torch.nn.utils.clip_grad_norm_(
-            model.parameters(),
-            GRAD_CLIP
-        )
+        # ----------------------------------------------------
+        # Gradient clipping
+        # ----------------------------------------------------
 
-        lr = get_lr(global_step)
+        if GRAD_CLIP > 0:
 
-        for param_group in optimizer.param_groups:
-            param_group["lr"] = lr
+            scaler.unscale_(optimizer)
+
+            torch.nn.utils.clip_grad_norm_(
+                raw_model.parameters(),
+                GRAD_CLIP
+            )
+
+        # ----------------------------------------------------
+        # Optimizer update
+        # ----------------------------------------------------
 
         scaler.step(optimizer)
         scaler.update()
 
-        global_step += 1
+        optimizer.zero_grad(set_to_none=True)
 
-        tokens_seen += (
-            group_size * BATCH_SIZE * BLOCK_SIZE
-        )
+        total_loss /= GRAD_ACCUM
+        main_loss /= GRAD_ACCUM
+        mtp_loss /= GRAD_ACCUM
 
-        # Advance the resume cursor only after a completed
-        # optimizer update.
-        batch_idx += group_size
+        completed_steps = step
 
-        next_batch_idx = batch_idx
+        # ----------------------------------------------------
+        # Epoch completion
+        # ----------------------------------------------------
 
-        # Move to the next epoch after finishing this one.
-        if next_batch_idx >= NUM_BATCHES_PER_EPOCH:
-            current_epoch += 1
-            next_batch_idx = 0
-
-        average_loss = group_loss / group_size
-
-        if global_step % PRINT_EVERY == 0:
+        if step % STEPS_PER_EPOCH == 0:
 
             print(
-                f"Epoch {min(current_epoch + 1, EPOCHS)}/{EPOCHS} "
-                f"| Step {global_step}/{TOTAL_STEPS} "
-                f"| Loss {average_loss:.4f} "
-                f"| LR {lr:.7g} "
-                f"| Tokens {tokens_seen:,}"
+                f"\nCompleted epoch {epoch + 1}/{EPOCHS}"
             )
 
-        # Evaluate periodically and at the end of each epoch.
-        epoch_finished = next_batch_idx == 0
+            epoch = min(
+                epoch + 1,
+                EPOCHS
+            )
+
+            train_position = 0
+
+        # ----------------------------------------------------
+        # LOGGING
+        # ----------------------------------------------------
+
+        if step % PRINT_EVERY == 0:
+
+            if device == "cuda":
+                torch.cuda.synchronize()
+
+            elapsed = time.time() - step_start
+
+            tok_per_sec = (
+                tokens_per_step / max(elapsed, 1e-9)
+            )
+
+            current_epoch = min(
+                step // STEPS_PER_EPOCH + (
+                    1 if step % STEPS_PER_EPOCH else 0
+                ),
+                EPOCHS
+            )
+
+            log = (
+                f"Step {step}/{TOTAL_STEPS} | "
+                f"Epoch {current_epoch}/{EPOCHS} | "
+                f"Loss {total_loss:.4f} | "
+                f"Main {main_loss:.4f} | "
+                f"MTP {mtp_loss:.4f} | "
+                f"LR {lr:.2e} | "
+                f"{tok_per_sec:,.0f} tok/s | "
+                f"Step {elapsed:.2f}s | "
+                f"Total {time.time() - start_time:.1f}s"
+            )
+
+            if device == "cuda":
+
+                allocated = (
+                    torch.cuda.memory_allocated() / 1024**3
+                )
+
+                reserved = (
+                    torch.cuda.memory_reserved() / 1024**3
+                )
+
+                peak = (
+                    torch.cuda.max_memory_allocated() / 1024**3
+                )
+
+                free, _ = torch.cuda.mem_get_info()
+
+                log += (
+                    f" | VRAM {allocated:.2f}/{reserved:.2f}GB"
+                    f" | Peak {peak:.2f}GB"
+                    f" | Free {free / 1024**3:.2f}GB"
+                )
+
+            tqdm.write(log)
+
+        # ----------------------------------------------------
+        # EVALUATION
+        # ----------------------------------------------------
 
         should_evaluate = (
-            global_step % EVAL_INTERVAL == 0
-            or epoch_finished
-            or global_step >= TOTAL_STEPS
+            step % EVAL_INTERVAL == 0
+            or step == TOTAL_STEPS
         )
 
         if should_evaluate:
 
             losses = estimate_loss()
 
-            print("\nEvaluation:")
-            print("Train loss:", f"{losses['train']:.4f}")
-            print("Val loss:", f"{losses['val']:.4f}")
-
-            if losses["val"] < best_val_loss:
-
-                best_val_loss = losses["val"]
-
-                save_checkpoint(BEST_CHECKPOINT)
-
-                print("New best checkpoint saved.")
+            train_loss, train_main = losses["train"]
+            val_loss, val_main = losses["val"]
 
             print(
-                f"Completed epoch position: "
-                f"{current_epoch}/{EPOCHS}, "
-                f"next batch: {next_batch_idx}"
+                f"\nEvaluation {step} | "
+                f"Train {train_loss:.4f} | "
+                f"Val {val_loss:.4f}"
             )
 
-        # Always save the latest resumable state after an
-        # evaluation or at the end of an epoch.
-        if should_evaluate:
-            save_checkpoint(LATEST_CHECKPOINT)
-            print("Latest checkpoint saved.")
+            print(
+                f"Main loss | "
+                f"Train {train_main:.4f} | "
+                f"Val {val_main:.4f}"
+            )
 
-        model.train()
+            # ------------------------------------------------
+            # Best checkpoint
+            # ------------------------------------------------
 
-print("\n" + "=" * 65)
-print("SFT FINISHED")
-print("=" * 65)
+            if val_loss < best_val_loss:
 
-print("Completed epochs:", EPOCHS)
-print("Optimizer steps:", global_step)
-print("Tokens processed:", f"{tokens_seen:,}")
-print("Best validation loss:", best_val_loss)
+                best_val_loss = val_loss
 
-save_checkpoint(LATEST_CHECKPOINT)
+                save_best(best_val_loss)
 
-print("Final checkpoint:", LATEST_CHECKPOINT)
-print("Best checkpoint:", BEST_CHECKPOINT)
+            # ------------------------------------------------
+            # Generation
+            # ------------------------------------------------
+
+            for split in ("train", "val"):
+
+                print(
+                    f"\n--- {split.upper()} SAMPLES ---"
+                )
+
+                samples = sample_text(split)
+
+                for i, sample in enumerate(samples):
+
+                    print(
+                        f"\n[{i + 1}] {sample}\n"
+                    )
+
+            # ------------------------------------------------
+            # Full checkpoint
+            # ------------------------------------------------
+
+            save_latest()
+
+    # --------------------------------------------------------
+    # FINAL SAVE
+    # --------------------------------------------------------
+
+    save_latest()
+
+    # --------------------------------------------------------
+    # FINISHED
+    # --------------------------------------------------------
+
+    print("\n=======================================================")
+    print("SFT TRAINING COMPLETE")
+    print("=======================================================")
+
+    print(f"Final step: {completed_steps}/{TOTAL_STEPS}")
+    print(f"Epochs: {EPOCHS}")
+    print(f"Best validation loss: {best_val_loss:.6f}")
+
+    print(
+        f"Total elapsed time: "
+        f"{time.time() - start_time:.2f}s"
+    )
+
+    print(f"Latest checkpoint: {LATEST_CHECKPOINT}")
+    print(f"Best checkpoint: {BEST_CHECKPOINT}")
+
+    print("=======================================================")
+
+    return raw_model, config
+
+
+# ============================================================
+# ENTRY POINT
+# ============================================================
+
+if __name__ == "__main__":
+
+    train_model()
