@@ -20,7 +20,7 @@ class ModelConfig:
     q_lora_rank: int = 128
 
     # Mixture of expert
-    n_experts: int = 10
+    n_experts: int = 8
     n_experts_per_token: int = 2
     expert_intermediate_size: int = 768
     shared_expert_intermediate_size: int = 768
