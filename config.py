@@ -9,7 +9,7 @@ class ModelConfig:
     
     # Core architecture
     vocab_size: int = 8192
-    block_size: int = 256
+    block_size: int = 1024
     n_layer: int = 7
     n_embd: int = 512
     n_head: int = 8
@@ -41,8 +41,8 @@ class ModelConfig:
     eval_interval: int = 250
     eval_iters: int = 128
     
-    batch_size: int = 128
-    gradient_accumulation_steps: int = 32
+    batch_size: int = 32
+    gradient_accumulation_steps: int = 8
     
     train_samples: int = 8
     train_sample_max_tokens: int = 64
