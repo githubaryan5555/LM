@@ -12,7 +12,7 @@ class ModelConfig:
     block_size: int = 1024
     n_layer: int = 8
     n_embd: int = 768
-    n_head: int = 8
+    n_head: int = 12
 
     
     # Multi-head latent attention
@@ -41,8 +41,8 @@ class ModelConfig:
     eval_interval: int = 250
     eval_iters: int = 128
     
-    batch_size: int = 8
-    gradient_accumulation_steps: int = 2
+    batch_size: int = 16
+    gradient_accumulation_steps: int = 1
     
     train_samples: int = 8
     train_sample_max_tokens: int = 64
