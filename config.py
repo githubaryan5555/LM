@@ -9,10 +9,10 @@ class ModelConfig:
     
     # Core architecture
     vocab_size: int = 32768
-    block_size: int = 2048
+    block_size: int = 1024
     n_layer: int = 16
     n_embd: int = 512
-    n_head: int = 16
+    n_head: int = 8
 
     
     # Multi-head latent attention
