@@ -10,7 +10,7 @@ class ModelConfig:
     # Core architecture
     vocab_size: int = 16384
     block_size: int = 1024
-    n_layer: int = 10
+    n_layer: int = 12
     n_embd: int = 768
     n_head: int = 12
 
@@ -20,7 +20,7 @@ class ModelConfig:
     q_lora_rank: int = 128
 
     # Mixture of expert
-    n_experts: int = 12
+    n_experts: int = 10
     n_experts_per_token: int = 2
     expert_intermediate_size: int = 768
     shared_expert_intermediate_size: int = 768
